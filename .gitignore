@@ -1,0 +1,5 @@
+*.so
+*.dylib
+
+test/test_c
+test/test_cpp
