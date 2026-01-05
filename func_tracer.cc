@@ -308,15 +308,75 @@ static void insert_leave_trace(gimple_seq* seq, const char* func_name)
     }
 }
 
-/* Pass 数据 */
+/* Pass 数据 - 在 EH lowering 之前运行 */
 const pass_data tracer_pass_data = {
     GIMPLE_PASS,
     "func_tracer",
     OPTGROUP_NONE,
     TV_NONE,
-    PROP_cfg,
+    PROP_gimple_any,    /* 只需要 GIMPLE 形式 */
     0, 0, 0, 0
 };
+
+/*
+ * 在 gimple_seq 中的所有 return 语句前插入 leave
+ */
+static void insert_leave_before_returns(gimple_seq* seq, const char* func_name)
+{
+    if (!*seq)
+        return;
+
+    gimple_stmt_iterator gsi;
+    for (gsi = gsi_start(*seq); !gsi_end_p(gsi); ) {
+        gimple* stmt = gsi_stmt(gsi);
+
+        /* 递归处理嵌套结构 */
+        switch (gimple_code(stmt)) {
+        case GIMPLE_BIND: {
+            gbind* bind = as_a<gbind*>(stmt);
+            gimple_seq body = gimple_bind_body(bind);
+            insert_leave_before_returns(&body, func_name);
+            gimple_bind_set_body(bind, body);
+            break;
+        }
+        case GIMPLE_TRY: {
+            gtry* try_stmt = as_a<gtry*>(stmt);
+            gimple_seq eval = gimple_try_eval(try_stmt);
+            gimple_seq cleanup = gimple_try_cleanup(try_stmt);
+            insert_leave_before_returns(&eval, func_name);
+            insert_leave_before_returns(&cleanup, func_name);
+            gimple_try_set_eval(try_stmt, eval);
+            gimple_try_set_cleanup(try_stmt, cleanup);
+            break;
+        }
+        case GIMPLE_CATCH: {
+            gcatch* catch_stmt = as_a<gcatch*>(stmt);
+            gimple_seq handler = gimple_catch_handler(catch_stmt);
+            insert_leave_before_returns(&handler, func_name);
+            gimple_catch_set_handler(catch_stmt, handler);
+            break;
+        }
+        case GIMPLE_EH_FILTER: {
+            geh_filter* filter = as_a<geh_filter*>(stmt);
+            gimple_seq failure = gimple_eh_filter_failure(filter);
+            insert_leave_before_returns(&failure, func_name);
+            gimple_eh_filter_set_failure(filter, failure);
+            break;
+        }
+        case GIMPLE_RETURN: {
+            /* 在 return 前插入 leave */
+            gimple_seq leave_seq = NULL;
+            insert_leave_trace(&leave_seq, func_name);
+            gsi_insert_seq_before(&gsi, leave_seq, GSI_SAME_STMT);
+            break;
+        }
+        default:
+            break;
+        }
+
+        gsi_next(&gsi);
+    }
+}
 
 /* Pass 类 */
 class func_tracer_pass : public gimple_opt_pass
@@ -336,28 +396,28 @@ public:
         tree fndecl = fun->decl;
         const char* func_name = lang_hooks.decl_printable_name(fndecl, 2);
 
-        /* 在入口块开头插入 */
-        basic_block entry_bb = single_succ(ENTRY_BLOCK_PTR_FOR_FN(fun));
-        gimple_stmt_iterator gsi = gsi_start_bb(entry_bb);
+        gimple_seq body = gimple_body(fndecl);
+        if (!body)
+            return 0;
 
+        /* 创建 enter 序列 */
         gimple_seq enter_seq = NULL;
         insert_enter_trace(&enter_seq, func_name);
-        gsi_insert_seq_before(&gsi, enter_seq, GSI_SAME_STMT);
 
-        /* 在所有 return 前插入 */
-        basic_block bb;
-        FOR_EACH_BB_FN(bb, fun) {
-            gimple_stmt_iterator last = gsi_last_bb(bb);
-            if (gsi_end_p(last))
-                continue;
+        /* 创建 finally 块（leave 序列） */
+        gimple_seq finally_seq = NULL;
+        insert_leave_trace(&finally_seq, func_name);
 
-            gimple* stmt = gsi_stmt(last);
-            if (gimple_code(stmt) == GIMPLE_RETURN) {
-                gimple_seq leave_seq = NULL;
-                insert_leave_trace(&leave_seq, func_name);
-                gsi_insert_seq_before(&last, leave_seq, GSI_SAME_STMT);
-            }
-        }
+        /* 用 try-finally 包裹原始函数体 */
+        gtry* try_finally = gimple_build_try(body, finally_seq, GIMPLE_TRY_FINALLY);
+
+        /* 组合新的函数体：enter + try-finally */
+        gimple_seq new_body = NULL;
+        gimple_seq_add_seq(&new_body, enter_seq);
+        gimple_seq_add_stmt(&new_body, try_finally);
+
+        /* 设置新的函数体 */
+        gimple_set_body(fndecl, new_body);
 
         return 0;
     }
@@ -397,9 +457,10 @@ int plugin_init(struct plugin_name_args* plugin_info,
     };
     register_callback(plugin_info->base_name, PLUGIN_INFO, nullptr, &info);
 
+    /* 在 tree-lower 之后、tree-eh 之前运行，这样 try-finally 能被正确处理 */
     struct register_pass_info pass_info = {
         .pass = new func_tracer_pass(g),
-        .reference_pass_name = "cfg",
+        .reference_pass_name = "lower",
         .ref_pass_instance_number = 1,
         .pos_op = PASS_POS_INSERT_AFTER
     };
